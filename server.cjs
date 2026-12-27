@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { WebSocketServer, WebSocket } = require('ws');
+const {resolveCollision} = require('./damage-physics.js');
 
 const TRACK = 402;
 const MAX_RACE_MS = 45000;
@@ -17,6 +18,8 @@ const staticFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/online.js', ['online.js', 'text/javascript; charset=utf-8']],
+  ['/damage-physics.js', ['damage-physics.js', 'text/javascript; charset=utf-8']],
+  ['/damage-effects.js', ['damage-effects.js', 'text/javascript; charset=utf-8']],
   ['/spectators.js', ['spectators.js', 'text/javascript; charset=utf-8']]
 ]);
 
@@ -27,7 +30,7 @@ const newInput = () => ({ gas: false, nitro: false, brake: 0, steer: 0 });
 const laneX = lane => lane === 0 ? -3.1 : 3.1;
 function resetPlayer(player) {
   Object.assign(player, { ready: false, x: laneX(player.lane), z: 0, rotation: 0, speed: 0,
-    nitro: 100, steer: 0, lateral: 0, finishTime: null, input: newInput(), lastInputAt: 0 });
+    nitro: 100, steer: 0, lateral: 0, damage:0, destroyed:false, finishTime: null, input: newInput(), lastInputAt: 0 });
 }
 function code() {
   let value;
@@ -40,11 +43,11 @@ function send(ws, data) {
 function state(room, player, now = Date.now()) {
   return {
     type: 'state', code: room.code, you: player.id, phase: room.phase, startAt: room.startAt,
-    serverTime: now, winner: room.winner, elapsed: room.phase === 'race' || room.phase === 'finished'
-      ? Math.max(0, (Math.min(now, room.endAt || now) - room.startAt) / 1000) : 0,
+    serverTime: now, winner: room.winner, reason:room.reason, elapsed: room.phase === 'race' || room.phase === 'finished'
+      ? Math.max(0, (Math.min(now, room.endAt || room.crashAt || now) - room.startAt) / 1000) : 0,
     players: [...room.players.values()].sort((a,b) => a.lane-b.lane).map(p => ({
       id:p.id, name:p.name, lane:p.lane, ready:p.ready, x:p.x, distance:p.z, rotation:p.rotation,
-      speed:p.speed, nitro:p.nitro, finishTime:p.finishTime
+      speed:p.speed, nitro:p.nitro, damage:p.damage, destroyed:p.destroyed, finishTime:p.finishTime
     }))
   };
 }
@@ -67,7 +70,7 @@ function leave(ws) {
   room.players.delete(ws.player.id);
   ws.room = ws.player = null;
   if (!room.players.size) { rooms.delete(room.code); return; }
-  room.phase = 'lobby'; room.startAt = 0; room.endAt = 0; room.winner = null;
+  room.phase = 'lobby'; room.startAt = 0; room.endAt = 0; room.winner = null; room.reason=null;room.crashAt=0;room.contacting=false;
   for (const p of room.players.values()) {
     resetPlayer(p);
     send(p.ws, {type:'notice', message:'Your opponent left. Invite another player using the same room code.'});
@@ -77,11 +80,11 @@ function leave(ws) {
 function start(room, now) {
   for (const p of room.players.values()) resetPlayer(p);
   room.phase = 'countdown'; room.startAt = now + COUNTDOWN_MS;
-  room.endAt = 0; room.winner = null;
+  room.endAt = 0; room.winner = null; room.reason=null;room.crashAt=0;room.contacting=false;
   broadcast(room, now);
 }
 function stepPlayer(p, dt, elapsed, now) {
-  if (p.finishTime !== null) return;
+  if (p.finishTime !== null || p.destroyed) return;
   const input = now - p.lastInputAt > 750 ? newInput() : p.input;
   const gas = input.gas;
   const boost = gas && input.nitro && p.nitro > 0;
@@ -112,13 +115,32 @@ function tick() {
     if (room.phase === 'countdown' && now >= room.startAt) room.phase = 'race';
     if (room.phase === 'race') {
       const elapsed = Math.max(0,(now-room.startAt)/1000);
-      for (const p of room.players.values()) stepPlayer(p, Math.min(dt,elapsed),elapsed,now);
       const racers = [...room.players.values()];
-      const completed = racers.filter(p => p.finishTime !== null).sort((a,b)=>a.finishTime-b.finishTime);
-      room.winner = completed[0]?.id || null;
-      if (racers.every(p => p.finishTime !== null) || now-room.startAt >= MAX_RACE_MS) {
-        room.phase = 'finished'; room.endAt = now;
-        broadcast(room, now);
+      if(room.crashAt){
+        // Freeze the race result long enough for both clients to see the explosion.
+        if(now-room.crashAt>=1700){
+          room.phase='finished';room.endAt=room.crashAt;broadcast(room,now);
+        }
+      }else{
+        for (const p of racers) stepPlayer(p, Math.min(dt,elapsed),elapsed,now);
+        const [a,b]=racers;
+        if(a&&b&&a.finishTime===null&&b.finishTime===null){
+          room.contacting=resolveCollision(a,b,dt,room.contacting);
+          if(a.destroyed||b.destroyed){
+            room.crashAt=now;room.reason='crash';
+            room.winner=a.destroyed===b.destroyed?null:a.destroyed?b.id:a.id;
+            for(const p of racers)p.speed=0;
+            broadcast(room,now);
+          }
+        }else room.contacting=false;
+        if(!room.crashAt){
+          const completed = racers.filter(p => p.finishTime !== null).sort((a,b)=>a.finishTime-b.finishTime);
+          room.winner = completed[0]?.id || null;
+          if (racers.every(p => p.finishTime !== null) || now-room.startAt >= MAX_RACE_MS) {
+            room.phase='finished';room.endAt=now;room.reason=completed.length?'finish':'timeout';
+            broadcast(room,now);
+          }
+        }
       }
     }
     if ((room.phase === 'countdown' || room.phase === 'race') && now-room.lastBroadcast >= SNAPSHOT_MS) {
@@ -161,7 +183,7 @@ wss.on('connection',ws=>{
     if(msg.type==='create'){
       if(ws.room) return send(ws,{type:'error',message:'Leave your current room first.'});
       if(rooms.size>=MAX_ROOMS) return send(ws,{type:'error',message:'Server is full. Try again later.'});
-      const room={code:code(),players:new Map(),phase:'lobby',startAt:0,endAt:0,winner:null,lastBroadcast:0};
+      const room={code:code(),players:new Map(),phase:'lobby',startAt:0,endAt:0,winner:null,lastBroadcast:0,reason:null,crashAt:0,contacting:false};
       rooms.set(room.code,room);addPlayer(ws,room,msg.name);return;
     }
     if(msg.type==='join'){

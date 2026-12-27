@@ -1,0 +1,9 @@
+{
+  "name": "nocturnal-drag-racing-multiplayer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Two-player room server for Nocturnal's 3D Drag Racing",
+  "scripts": { "start": "node server.cjs", "test": "node --test test/*.test.cjs" },
+  "engines": { "node": ">=20" },
+  "dependencies": { "ws": "^8.23.4" }
+}

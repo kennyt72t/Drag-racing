@@ -160,7 +160,11 @@ function makeCar(color,x,name){
 let roadster=makeCar(0xc90017,-3.1,'NOCTURNAL'),sports=makeCar(0x1157c8,3.1,'RIVAL');
 let player=roadster,opponent=sports,localLane=0;
 let playerName='NOCTURNAL',opponentName='RIVAL';
-function selectLane(lane){localLane=lane===1?1:0;player=localLane===1?sports:roadster;opponent=localLane===1?roadster:sports;}
+function ensureCarsVisible(){
+ // Both lane cars stay attached to the scene, including after room changes or a wreck.
+ for(const car of [roadster,sports]){if(car.parent!==scene)scene.add(car);car.visible=true;}
+}
+function selectLane(lane){localLane=lane===1?1:0;player=localLane===1?sports:roadster;opponent=localLane===1?roadster:sports;ensureCarsVisible();}
 function setCarName(car,name){
  name=(name||'DRIVER').toUpperCase().slice(0,16);
  if(car.userData.plateName===name)return;
@@ -186,9 +190,8 @@ function parseEmbeddedCar(encoded){
  for(let i=0;i<raw.length;i++)data[i]=raw.charCodeAt(i);
  return new Promise((resolve,reject)=>new GLTFLoader().parse(data.buffer,'',resolve,reject));
 }
-Promise.all([parseEmbeddedCar(primaryGlbBase64),parseEmbeddedCar(rivalGlbBase64)]).then(([p,r])=>{
- const build=(gltf,old,isPlayer)=>{
-  const car=new THREE.Group();car.position.copy(old.position);car.rotation.copy(old.rotation);
+const buildEmbeddedCar=(gltf,old)=>{
+  const car=new THREE.Group();car.position.copy(old.position);car.rotation.copy(old.rotation);car.visible=true;
   const model=gltf.scene;
   // Both original GLBs have realistic ~4.4m length and y=0 ground contact.
   model.rotation.y=Math.PI;
@@ -214,10 +217,16 @@ Promise.all([parseEmbeddedCar(primaryGlbBase64),parseEmbeddedCar(rivalGlbBase64)
   scene.add(car);
   scene.remove(old);
   return car;
- };
- roadster=build(p,roadster,true);sports=build(r,sports,false);selectLane(localLane);setPlayerName(playerName);setOpponentName(opponentName);
- console.info('Original convertible Roadster and Sports Car GLBs restored');
-}).catch(e=>console.error('Car GLB load failed; fallback cars remain:',e));
+};
+function replaceLaneModel(encoded,lane){
+ return parseEmbeddedCar(encoded).then(gltf=>{
+  if(lane===0)roadster=buildEmbeddedCar(gltf,roadster);else sports=buildEmbeddedCar(gltf,sports);
+  selectLane(localLane);setPlayerName(playerName);setOpponentName(opponentName);
+ }).catch(e=>{console.error('Car GLB load failed; retaining its visible fallback:',e);ensureCarsVisible();});
+}
+// Load independently; a failed rival model can never remove or hide the other car.
+replaceLaneModel(primaryGlbBase64,0);
+replaceLaneModel(rivalGlbBase64,1);
 // Starting tree
 const tree=new THREE.Group();tree.position.set(-.15,0,-11);scene.add(tree);groupCube(tree,.18,6,.18,mat(0x353535),0,3,0);const bulbs=[];for(let i=0;i<5;i++){const s=new THREE.Mesh(new THREE.SphereGeometry(.22,12,12),new THREE.MeshStandardMaterial({color:0x262b30,emissive:0x000000,emissiveIntensity:3}));s.position.set(0,5.25-i*.72,.25);tree.add(s);bulbs.push(s)}function lightBulb(i,on,color){bulbs[i].material.color.setHex(on?color:0x242830);bulbs[i].material.emissive.setHex(on?color:0)}
 // Finish arch and checkerboard banner
@@ -327,7 +336,8 @@ function handleOnlineMessage(message){
  const me=message.players.find(p=>p.id===message.you),other=message.players.find(p=>p.id!==message.you);
  if(!me)return;
  if(localLane!==me.lane)selectLane(me.lane);
- setPlayerName(me.name);setOpponentName(other?.name||'OPPONENT');opponent.visible=!!other;
+ setPlayerName(me.name);setOpponentName(other?.name||'OPPONENT');ensureCarsVisible();
+ if(!other){opponent.position.set(me.lane===0?3.1:-3.1,.2,0);opponent.rotation.y=0;}
  if(message.phase==='lobby'){if(prev!=='lobby')resetDamage();phase='menu';onlineRematchLobby=false;showOnlineLobby();$('msg').textContent='';return;}
  if(message.phase==='countdown'){
   if(prev!=='countdown'){resetDamage();runID++;phase='countdown';onlineCountdownLabel='';onlineRematchLobby=false;elapsed=dist=rivalDist=speed=0;nitro=100;steer=lateralSpeed=0;player.position.set(me.x,.2,0);player.rotation.y=0;if(other){opponent.position.set(other.x,.2,0);opponent.rotation.y=0;}for(let i=0;i<5;i++)lightBulb(i,false,0);$('overlay').style.display='none';}
@@ -357,7 +367,7 @@ function onlineFrame(dt,now,gas,boost,brake,steering){
  const me=data.players.find(p=>p.id===data.you),other=data.players.find(p=>p.id!==data.you);if(!me)return;
  if(data.phase==='race'||data.phase==='countdown')online.input({gas,nitro:boost,brake,steer:steering},now);
  const apply=(car,p)=>{if(!p)return;const smooth=data.phase==='race'?Math.min(1,dt*18):1;car.position.x+=(p.x-car.position.x)*smooth;car.position.z+=(-p.distance-car.position.z)*smooth;car.rotation.y+=(p.rotation-car.rotation.y)*smooth;};
- apply(player,me);apply(opponent,other);
+ apply(player,me);apply(opponent,other);ensureCarsVisible();
  speed=me.speed;dist=me.distance;nitro=me.nitro;rivalDist=other?.distance||0;elapsed=me.finishTime??data.elapsed;carDamage=me.damage||0;rivalDamage=other?.damage||0;
  const serverNow=data.serverTime+(now-onlineReceivedAt);
  if(data.phase==='countdown'){
@@ -395,8 +405,8 @@ function setHorn(held){
 }
 function beep(freq=440,dur=.16){if(!ctx||muted)return;let o=ctx.createOscillator(),g=ctx.createGain();o.frequency.value=freq;o.type='square';g.gain.value=.065;o.connect(g).connect(ctx.destination);o.start();g.gain.exponentialRampToValueAtTime(.001,ctx.currentTime+dur);o.stop(ctx.currentTime+dur)}
 function cheerSound(duration=2){if(!ctx||muted)return;let n=Math.floor(ctx.sampleRate*duration),buffer=ctx.createBuffer(1,n,ctx.sampleRate),data=buffer.getChannelData(0);for(let i=0;i<n;i++)data[i]=(Math.random()*2-1)*(.4+.6*Math.sin(i/ctx.sampleRate*19)**2);let src=ctx.createBufferSource(),filter=ctx.createBiquadFilter(),gain=ctx.createGain();src.buffer=buffer;filter.type='bandpass';filter.frequency.value=750;filter.Q.value=.55;gain.gain.value=.12;src.connect(filter).connect(gain).connect(ctx.destination);src.start();gain.gain.setValueAtTime(.12,ctx.currentTime);gain.gain.exponentialRampToValueAtTime(.001,ctx.currentTime+duration)}
-function reset(){if(raceMode==='online')online.close();raceMode='single';onlineState=null;onlineRematchLobby=false;selectLane(0);opponent.visible=true;setPlayerName($('driver').value.trim()||'NOCTURNAL');setOpponentName('RIVAL');$('online').style.display='none';$('again').textContent='RACE AGAIN';runID++;phase='menu';resetDamage();elapsed=dist=rivalDist=speed=0;nitro=100;player.position.set(-3.1,.2,0);player.rotation.y=0;steer=lateralSpeed=0;opponent.position.set(3.1,.2,0);$('msg').textContent='';$('panel').classList.remove('perfect');$('result').style.display='none';$('start').style.display='block';$('overlay').style.display='flex';for(let i=0;i<5;i++)lightBulb(i,false,0)}
-function countdown(){if(raceMode==='online')return;audioInit();$('online').style.display='none';$('again').textContent='RACE AGAIN';ctx?.resume();let name=$('driver').value.trim()||'NOCTURNAL';setPlayerName(name);$('overlay').style.display='none';phase='countdown';resetDamage();elapsed=dist=rivalDist=speed=0;nitro=100;player.position.set(-3.1,.2,0);player.rotation.y=0;steer=lateralSpeed=0;opponent.position.set(3.1,.2,0);opponent.rotation.y=0;rivalFinish=14+Math.random()*6;playerFinish=0;const id=++runID;let ticks=[{t:0,msg:'STAGE',bulb:-1},{t:950,msg:'3',bulb:0},{t:1750,msg:'2',bulb:1},{t:2550,msg:'1',bulb:2},{t:3350,msg:'GO!',bulb:3}];for(let tick of ticks)setTimeout(()=>{if(id!==runID)return;$('msg').textContent=tick.msg;if(tick.bulb>=0){lightBulb(tick.bulb,true,tick.bulb===3?0x11ff3c:0xffc600);beep(tick.bulb===3?900:450,.2)}if(tick.bulb===3){phase='race';launchTime=performance.now();setTimeout(()=>{if(id===runID&&phase==='race')$('msg').textContent=''},800)}},tick.t)}
+function reset(){if(raceMode==='online')online.close();raceMode='single';onlineState=null;onlineRematchLobby=false;selectLane(0);ensureCarsVisible();setPlayerName($('driver').value.trim()||'NOCTURNAL');setOpponentName('RIVAL');$('online').style.display='none';$('again').textContent='RACE AGAIN';runID++;phase='menu';resetDamage();elapsed=dist=rivalDist=speed=0;nitro=100;player.position.set(-3.1,.2,0);player.rotation.y=0;steer=lateralSpeed=0;opponent.position.set(3.1,.2,0);opponent.rotation.y=0;$('msg').textContent='';$('panel').classList.remove('perfect');$('result').style.display='none';$('start').style.display='block';$('overlay').style.display='flex';for(let i=0;i<5;i++)lightBulb(i,false,0)}
+function countdown(){if(raceMode==='online')return;selectLane(0);ensureCarsVisible();audioInit();$('online').style.display='none';$('again').textContent='RACE AGAIN';ctx?.resume();let name=$('driver').value.trim()||'NOCTURNAL';setPlayerName(name);$('overlay').style.display='none';phase='countdown';resetDamage();elapsed=dist=rivalDist=speed=0;nitro=100;player.position.set(-3.1,.2,0);player.rotation.y=0;steer=lateralSpeed=0;opponent.position.set(3.1,.2,0);opponent.rotation.y=0;rivalFinish=14+Math.random()*6;playerFinish=0;const id=++runID;let ticks=[{t:0,msg:'STAGE',bulb:-1},{t:950,msg:'3',bulb:0},{t:1750,msg:'2',bulb:1},{t:2550,msg:'1',bulb:2},{t:3350,msg:'GO!',bulb:3}];for(let tick of ticks)setTimeout(()=>{if(id!==runID)return;$('msg').textContent=tick.msg;if(tick.bulb>=0){lightBulb(tick.bulb,true,tick.bulb===3?0x11ff3c:0xffc600);beep(tick.bulb===3?900:450,.2)}if(tick.bulb===3){phase='race';launchTime=performance.now();setTimeout(()=>{if(id===runID&&phase==='race')$('msg').textContent=''},800)}},tick.t)}
 function finish(){if(phase!=='race')return;phase='finished';playerFinish=elapsed;let won=dist>=402&&(rivalDist<402||elapsed<=rivalFinish);let perfect=won&&elapsed<=8.75;let best=Number(localStorage.getItem('nocturnal3dBest')||0);if(!best||elapsed<best){localStorage.setItem('nocturnal3dBest',String(elapsed));$('best').textContent=elapsed.toFixed(3)+'s'}$('panel').classList.toggle('perfect',perfect);$('result').style.display='block';$('start').style.display='none';$('overlay').style.display='flex';$('trophy').textContent=perfect?'🏆':won?'🥇':'🏁';$('trophy').style.fontSize=perfect?'125px':'65px';$('resultTitle').textContent=perfect?'🏆 PERFECT RACE TROPHY!':won?'YOU WIN!':'RIVAL WINS';$('resultBody').innerHTML=`Your time: <b>${elapsed.toFixed(3)}s</b><br>Rival target: <b>${rivalFinish.toFixed(3)}s</b><br>Your damage: <b>${Math.floor(carDamage)}%</b> • Rival: <b>${Math.floor(rivalDamage)}%</b><br>${perfect?'🏆 PERFECT TROPHY UNLOCKED!':won?'Great race! Reach 8.75s for the perfect trophy.':'Try nitrous to beat your rival.'}`;beep(perfect?1100:700,.6);if(won)cheerSound(perfect?3.2:1.8)}
 function update(dt,now){let pads=Array.from(navigator.getGamepads?.()||[]).filter(Boolean);
 let gp=pads.find(p=>p.index===gamepadIndex)||pads[0]||null;
@@ -457,6 +467,6 @@ function loop(now){for(const lamp of groundFlashers){if(now>=lamp.next){lamp.on=
  fan.arms[1].rotation.z=2.8*cheer+.12*Math.sin(now*.004+fan.cheerPhase);
  fan.arms[0].rotation.x=.18*wave;
  fan.arms[1].rotation.x=-.18*Math.sin(now*.0043+fan.cheerPhase);
-}renderer.render(scene,camera);requestAnimationFrame(loop)}camera.position.set(-3,5,14);requestAnimationFrame(loop);
+}ensureCarsVisible();renderer.render(scene,camera);requestAnimationFrame(loop)}camera.position.set(-3,5,14);requestAnimationFrame(loop);
 $('startBtn').onclick=countdown;$('onlineBtn').onclick=openOnline;$('roomCreate').onclick=()=>joinOnline(true);$('roomJoinBtn').onclick=()=>joinOnline(false);$('roomReady').onclick=onlineReady;$('onlineBack').onclick=reset;$('copyCode').onclick=async()=>{try{await navigator.clipboard.writeText(onlineState.code);$('onlineStatus').textContent='Room code copied!';}catch{$('onlineStatus').textContent='Share room code: '+(onlineState?.code||'');}};$('again').onclick=()=>raceMode==='online'?onlineAgain():countdown();$('restart').onclick=reset;$('soundBtn').onclick=()=>{muted=!muted;if(muted&&hornGain&&ctx){hornGain.gain.cancelScheduledValues(ctx.currentTime);hornGain.gain.setTargetAtTime(0,ctx.currentTime,.012)}$('soundBtn').textContent=muted?'🔇 Sound OFF':'🔊 Sound ON';if(!muted)audioInit()};window.addEventListener('keydown',e=>{if(e.target.tagName==='INPUT')return;if(['Space','ArrowUp','ArrowLeft','ArrowRight'].includes(e.code))e.preventDefault();if(['KeyW','ArrowUp'].includes(e.code))keys.gas=true;if(['Space','KeyB'].includes(e.code))keys.nitro=true;if(['ArrowLeft','KeyA'].includes(e.code))keys.left=true;if(['ArrowRight','KeyD'].includes(e.code))keys.right=true;if(e.code==='KeyR')reset();if(e.code==='KeyM')$('soundBtn').click();if(e.code==='Enter'&&phase==='menu'){if(raceMode==='online')onlineReady();else countdown()}});window.addEventListener('keyup',e=>{if(['KeyW','ArrowUp'].includes(e.code))keys.gas=false;if(['Space','KeyB'].includes(e.code))keys.nitro=false;if(['ArrowLeft','KeyA'].includes(e.code))keys.left=false;if(['ArrowRight','KeyD'].includes(e.code))keys.right=false});for(let [id,key] of [['gas','gas'],['nitro','nitro'],['left','left'],['rightSteer','right']]){let b=$(id);b.addEventListener('pointerdown',e=>{e.preventDefault();keys[key]=true;b.setPointerCapture(e.pointerId)});for(let ev of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(ev,()=>keys[key]=false)}window.addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
 </script></body></html>
